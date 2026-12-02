@@ -1,3 +1,4 @@
+/// <reference types="vite/client" />
 import { useState, useEffect, useRef } from "react";
 import type { User } from "@supabase/supabase-js";
 import {
