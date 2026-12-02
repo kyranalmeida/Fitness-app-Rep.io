@@ -6,6 +6,7 @@ import {
   ScanEye, Activity
 } from "lucide-react";
 import { PoseLandmarker, FilesetResolver, DrawingUtils } from "@mediapipe/tasks-vision";
+import { Turnstile, type TurnstileInstance } from "@marsidev/react-turnstile";
 import { supabase } from "./supabase";
 
 type ExerciseKey = "pushups" | "squats" | "deadlifts";
@@ -14,8 +15,6 @@ type Side = "left" | "right";
 // ── AI Vision Helpers (moved up for type access) ──────────────────────────────
 type Landmark = { x: number; y: number; z: number; visibility: number };
 
-// FIX: per-exercise thresholds instead of one global 160/90 pair, which was
-// tuned for nothing in particular and badly under-counted squats especially.
 const EXERCISES: Record<
   ExerciseKey,
   {
@@ -39,7 +38,6 @@ const EXERCISES: Record<
     upThreshold: 155,
     downThreshold: 95,
     minVisibility: 0.6,
-    // FIX: Ensure wrists stay below shoulders (y increases downwards)
     validateForm: (landmarks) => {
       const leftWrist = landmarks[15], leftShoulder = landmarks[11];
       const rightWrist = landmarks[16], rightShoulder = landmarks[12];
@@ -79,7 +77,6 @@ interface SupabaseLog {
   created_at: string;
 }
 
-// FIX: typed instead of `any` — gets real autocomplete/safety at call sites.
 interface AppSettings {
   audioFeedback: boolean;
   cameraFacing: "user" | "environment";
@@ -94,9 +91,6 @@ function formatDate(dateStr: string) {
   return d.toLocaleDateString([], { weekday: "short", month: "short", day: "numeric" });
 }
 
-// FIX: simple mount-transition hook so panels "materialize" (per Apple's
-// motion guidance) instead of hard-cutting in, while still respecting
-// prefers-reduced-motion via the motion-reduce: Tailwind variant below.
 function useEnterTransition() {
   const [mounted, setMounted] = useState(false);
   useEffect(() => {
@@ -115,10 +109,6 @@ function calculateAngle(a: { x: number; y: number }, b: { x: number; y: number }
   return angle;
 }
 
-// FIX: side selection now "sticks" to whichever side locked in for the
-// current rep instead of recomputing every frame. Recomputing every frame
-// let a visibility flicker mid-rep swap the joint triplet, which reads as a
-// fake 20-30° angle jump and got miscounted as motion.
 function getActiveJoints(landmarks: Landmark[], exerciseKey: ExerciseKey, lockedSide: Side | null) {
   const { left, right } = EXERCISES[exerciseKey].joints;
 
@@ -145,8 +135,6 @@ function getActiveJoints(landmarks: Landmark[], exerciseKey: ExerciseKey, locked
   };
 }
 
-// FIX: settings.audioFeedback existed as a toggle in Settings but nothing
-// ever read it. This makes it real.
 let audioCtx: AudioContext | null = null;
 function playRepTone() {
   try {
@@ -162,13 +150,10 @@ function playRepTone() {
     osc.start();
     osc.stop(audioCtx.currentTime + 0.13);
   } catch {
-    // Blocked by autoplay policy or unsupported — it's just a beep, fail silently.
+    // Blocked by autoplay policy or unsupported — fail silently.
   }
 }
 
-// FIX: load the pose model once per app session instead of once per
-// CameraScreen mount. Previously, backing out and picking a different
-// exercise reloaded the WASM runtime + model from scratch every time.
 let landmarkerPromise: Promise<PoseLandmarker> | null = null;
 function getPoseLandmarker(): Promise<PoseLandmarker> {
   if (!landmarkerPromise) {
@@ -181,7 +166,7 @@ function getPoseLandmarker(): Promise<PoseLandmarker> {
       await landmarker.setOptions({ runningMode: "VIDEO" });
       return landmarker;
     })().catch((err) => {
-      landmarkerPromise = null; // allow retry on next mount
+      landmarkerPromise = null;
       throw err;
     });
   }
@@ -284,9 +269,6 @@ function AccountScreen({
   const [editName, setEditName] = useState(user?.user_metadata?.full_name || "");
   const [savingProfile, setSavingProfile] = useState(false);
 
-  // FIX: quote + escape every field so exercise/user data containing commas
-  // or quotes can't corrupt the CSV (not exploitable today with fixed
-  // exercise labels, but a landmine if custom exercise names are ever added).
   const csvField = (value: string | number) => `"${String(value).replace(/"/g, '""')}"`;
 
   const exportCSV = () => {
@@ -336,6 +318,7 @@ function AccountScreen({
             type="text"
             value={editName}
             onChange={(e) => setEditName(e.target.value)}
+            maxLength={80}
             className="w-full px-4 py-3.5 rounded-sm bg-[#141414] border border-[#333] text-[#f0f0f0] focus:outline-none focus:border-[#c8ff00] transition-colors"
           />
           <button
@@ -523,8 +506,6 @@ export function CameraScreen({
       });
     return () => {
       cancelled = true;
-      // NOTE: intentionally not closing the shared landmarker here — it's a
-      // module-level singleton reused across camera sessions.
     };
   }, []);
 
@@ -716,7 +697,6 @@ export function CameraScreen({
           </div>
         )}
 
-        {/* Updated: Moved to bottom-left corner so it doesn't obstruct the user */}
         <div className="absolute bottom-5 left-5 flex flex-col items-center px-6 py-3 rounded-sm z-20 bg-black/70 backdrop-blur-md">
           <span
             className="font-black leading-none tabular-nums text-[88px]"
@@ -812,8 +792,6 @@ const ONBOARDING_SLIDES = [
   },
 ];
 
-// FIX: map raw Supabase auth errors to friendlier copy instead of showing
-// SDK error strings verbatim.
 function friendlyAuthError(message: string): string {
   const m = message.toLowerCase();
   if (m.includes("invalid login credentials")) return "That email or password isn't right. Try again.";
@@ -833,6 +811,9 @@ function AuthScreen() {
   const [error, setError] = useState<string | null>(null);
   const [signUpSuccessMessage, setSignUpSuccessMessage] = useState<string | null>(null);
 
+  const [captchaToken, setCaptchaToken] = useState<string | null>(null);
+  const turnstileRef = useRef<TurnstileInstance | null>(null);
+
   const [currentSlide, setCurrentSlide] = useState(0);
 
   useEffect(() => {
@@ -844,6 +825,11 @@ function AuthScreen() {
 
   const handleAuth = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!captchaToken) {
+      setError("Please complete the verification check first.");
+      return;
+    }
+
     setLoading(true);
     setError(null);
     setSignUpSuccessMessage(null);
@@ -852,12 +838,12 @@ function AuthScreen() {
         const { data, error } = await supabase.auth.signUp({
           email,
           password,
-          options: { data: { full_name: fullName } },
+          options: {
+            captchaToken,
+            data: { full_name: fullName },
+          },
         });
         if (error) throw error;
-        // FIX: don't assume email confirmation is off — Supabase returns no
-        // session when confirmation is required, so branch on that instead
-        // of always claiming "you can now log in."
         if (!data.session) {
           setSignUpSuccessMessage("Account created! Check your email to confirm before logging in.");
         } else {
@@ -865,12 +851,18 @@ function AuthScreen() {
         }
         setIsSignUp(false);
       } else {
-        const { error } = await supabase.auth.signInWithPassword({ email, password });
+        const { error } = await supabase.auth.signInWithPassword({
+          email,
+          password,
+          options: { captchaToken },
+        });
         if (error) throw error;
       }
     } catch (err: any) {
       setError(friendlyAuthError(err.message ?? "Something went wrong. Please try again."));
     } finally {
+      turnstileRef.current?.reset();
+      setCaptchaToken(null);
       setLoading(false);
     }
   };
@@ -880,9 +872,18 @@ function AuthScreen() {
       setError("Please enter your email address first.");
       return;
     }
+    if (!captchaToken) {
+      setError("Please complete the verification check first.");
+      return;
+    }
+
     setLoading(true);
     setError(null);
-    const { error } = await supabase.auth.resetPasswordForEmail(email);
+    const { error } = await supabase.auth.resetPasswordForEmail(email, {
+      captchaToken,
+    });
+    turnstileRef.current?.reset();
+    setCaptchaToken(null);
     setLoading(false);
     
     if (error) setError(error.message);
@@ -892,7 +893,7 @@ function AuthScreen() {
   const slide = ONBOARDING_SLIDES[currentSlide];
 
   return (
-    <div className="flex flex-col items-center justify-between h-full w-full bg-[#0a0a0a] px-6 py-10">
+    <div className="flex flex-col items-center justify-between h-full w-full bg-[#0a0a0a] px-6 py-10 overflow-y-auto">
       <div className="flex items-center gap-3 shrink-0">
         <div className="w-10 h-10 rounded-sm flex items-center justify-center font-black bg-[#c8ff00] text-[#0a0a0a] text-xl" style={{ fontFamily: "'Barlow Condensed', sans-serif" }}>R</div>
         <span className="font-black uppercase text-3xl tracking-wider text-[#f0f0f0]" style={{ fontFamily: "'Barlow Condensed', sans-serif" }}>
@@ -939,6 +940,7 @@ function AuthScreen() {
               aria-label="Full Name"
               value={fullName}
               onChange={(e) => setFullName(e.target.value)}
+              maxLength={80}
               required={isSignUp}
               className="w-full px-4 py-3.5 rounded-sm bg-[#141414] border border-[#333] text-[#f0f0f0] placeholder-[#666] focus:outline-none focus:border-[#c8ff00] transition-colors"
               style={{ fontFamily: "'DM Mono', monospace", fontSize: 14 }}
@@ -979,6 +981,17 @@ function AuthScreen() {
           </div>
         )}
 
+        <div className="flex justify-center">
+          <Turnstile
+            ref={turnstileRef}
+            siteKey={import.meta.env.VITE_TURNSTILE_SITE_KEY}
+            onSuccess={(token) => setCaptchaToken(token)}
+            onExpire={() => setCaptchaToken(null)}
+            onError={() => setCaptchaToken(null)}
+            options={{ theme: "dark" }}
+          />
+        </div>
+
         {error && (
           <p className="text-[#ff3b3b] text-xs text-center font-bold tracking-wide" role="alert" style={{ fontFamily: "'DM Mono', monospace" }}>
             {error}
@@ -992,7 +1005,7 @@ function AuthScreen() {
 
         <button
           type="submit"
-          disabled={loading}
+          disabled={loading || !captchaToken}
           className="w-full mt-2 py-4 rounded-sm font-black uppercase tracking-widest text-base disabled:opacity-50 active:scale-95 transition-all"
           style={{ fontFamily: "'Barlow Condensed', sans-serif", backgroundColor: "#c8ff00", color: "#0a0a0a" }}
         >
@@ -1023,7 +1036,7 @@ export default function App() {
   const [logs, setLogs] = useState<SupabaseLog[]>([]);
   const [camera, setCamera] = useState<ExerciseKey | null>(null);
   const [counts, setCounts] = useState<Record<ExerciseKey, number>>({ pushups: 0, squats: 0, deadlifts: 0 });
-  const [saveError, setSaveError] = useState<string | null>(null); // FIX: surfaced instead of console-only
+  const [saveError, setSaveError] = useState<string | null>(null);
 
   const [settings, setSettings] = useState<AppSettings>({
     audioFeedback: true,
@@ -1095,8 +1108,6 @@ export default function App() {
     setCounts({ pushups: 0, squats: 0, deadlifts: 0 });
     setCurrentView("app");
   };
-
-  // ── Determine Active View ───────────────────────────────────────────────────
 
   if (!user) {
     return (
